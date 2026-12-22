@@ -9,6 +9,7 @@ export type Table =
 export type Row = Record<string, string | number | null> & { id: string };
 export interface Environment {
   DB: D1Database;
+  ACCESS_TEAM_DOMAIN?: string;
 }
 export type ApiEnvironment = { Bindings: Environment; Variables: { actor: string } };
 
