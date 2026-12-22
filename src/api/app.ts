@@ -56,7 +56,12 @@ app.use(
   }),
 );
 app.use('*', async (c, next) => {
-  c.set('actor', (await authenticateAccessPrincipal(c.executionCtx.access)).identity);
+  const principal = await authenticateAccessPrincipal(
+    c.executionCtx.access,
+    c.req.header('Cf-Access-Jwt-Assertion'),
+    c.env.ACCESS_TEAM_DOMAIN,
+  );
+  c.set('actor', principal.identity);
   if (['POST', 'PATCH', 'DELETE', 'PUT'].includes(c.req.method)) {
     const origin = c.req.header('origin');
     if (

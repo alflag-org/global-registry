@@ -83,7 +83,13 @@ The default address is `https://<worker>.<account>.workers.dev`; a custom domain
 
 ## Machine access
 
-For API automation, create a Cloudflare Access Service Token and permit it with a **Service Auth** policy on the Worker's Access application. Store its credentials only in the external client's secret storage.
+1. Create a [Cloudflare Access Service Token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/) and permit that token with a **Service Auth** policy on the Worker's Access application. Store the Client ID and Client Secret only in the external client's secret storage.
+2. In **Zero Trust → Settings**, copy the team domain, for example `<team-name>.cloudflareaccess.com`.
+3. In **Workers & Pages → your Global Registry Worker → Settings → Variables and Secrets**, select **Add**. Choose **Text**, enter `ACCESS_TEAM_DOMAIN` as the variable name and paste the team domain without a scheme or path. Select **Deploy**. Wrangler preserves dashboard variables on subsequent deployments.
+
+This runtime setting lets the Worker verify a service request when Access supplies no user identity. Browser sign-in works without it. Update the setting if you rename your Zero Trust team.
+
+Verify that the client can list locations using its stored credentials.
 
 ```sh
 curl --fail-with-body \
@@ -92,4 +98,4 @@ curl --fail-with-body \
   "https://<worker>.<account>.workers.dev/api/v1/locations"
 ```
 
-Access validates the credentials before invoking the Worker. Machine mutations are audited as `service:<service_token_id>`.
+Expect HTTP 200. For HTTP 403, check the Service Auth policy and confirm that `ACCESS_TEAM_DOMAIN` matches the team protecting this Worker. Machine mutations are audited as `service:<client_id>`.

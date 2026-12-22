@@ -30,6 +30,6 @@ Normal writes go through the API. Direct database changes bypass application val
 
 ## Authentication
 
-The application trusts the Worker runtime’s `ctx.access` identity. Missing or malformed identities are rejected. Every identity allowed by Access can read and edit inventory; the application has no separate accounts or roles.
+Every request requires the Worker runtime's `ctx.access`. Global Registry uses the identity returned by `getIdentity()` to record the Access user ID or Service Token Client ID. All admitted identities can read and edit inventory.
 
-Audit records identify people by Access user ID and machine clients by Service Token ID. Service Token credentials are handled by Access and are not stored by the application. Local development uses Wrangler’s Access identity simulation.
+For Service Token authentication, `getIdentity()` can return `undefined`. In that case the Worker verifies the [application JWT](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/) from Access against the [configured team](deployment.md#machine-access) and the application audience supplied by `ctx.access.aud`. The signed `common_name` identifies the client. An invalid identity or a failed identity lookup stops the request.
