@@ -10,7 +10,7 @@ export function auditStatement(
   db: D1Database,
   actor: string,
   action: string,
-  table: Table,
+  table: Table | 'builds',
   columns: readonly string[],
   where: string,
   bindings: unknown[],

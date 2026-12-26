@@ -1,5 +1,7 @@
 import { createRoute, z, type OpenAPIHono } from '@hono/zod-openapi';
 import * as s from './schemas';
+import { build, buildQuery, reserveInput, updateInput } from './builds';
+import { listBuilds, getBuild, reserve, changeBuild } from '../db/builds';
 import * as q from '../db/queries';
 import * as details from '../db/details';
 import { allocate } from '../ipam/allocate';
@@ -211,6 +213,56 @@ const resources: Resource[] = [
 ];
 export function registerRoutes(app: OpenAPIHono<ApiEnvironment>) {
   for (const resource of resources) registerResource(app, resource);
+  const path = '/api/v1/builds';
+  const tags = ['Build'];
+  app.openapi(
+    createRoute({
+      method: 'get',
+      path,
+      tags,
+      summary: 'List active reservations, or look up an original request including deleted builds',
+      request: { query: buildQuery },
+      responses: { 200: json(z.object({ items: z.array(build), total: z.int() })), ...errors },
+    }),
+    async (c) => c.json(await listBuilds(c.env.DB, c.req.valid('query')), 200),
+  );
+  app.openapi(
+    createRoute({
+      method: 'get',
+      path: path + '/{id}',
+      tags,
+      summary: 'Get a build reservation',
+      request: { params: s.params },
+      responses: { 200: json(build), ...errors },
+    }),
+    async (c) => c.json(await getBuild(c.env.DB, c.req.valid('param').id), 200),
+  );
+  app.openapi(
+    createRoute({
+      method: 'post',
+      path,
+      tags,
+      summary: 'Reserve a hostname, cluster slot, MAC and IPv4 address or replay the same request',
+      request: { body: { required: true, content: json(reserveInput).content } },
+      responses: { 201: json(build), ...errors },
+    }),
+    async (c) => c.json(await reserve(c.env.DB, c.get('actor'), c.req.valid('json')), 201),
+  );
+  app.openapi(
+    createRoute({
+      method: 'patch',
+      path: path + '/{id}',
+      tags,
+      summary: 'Advance a build and bind or release owned inventory atomically',
+      request: { params: s.params, body: { required: true, content: json(updateInput).content } },
+      responses: { 200: json(build), ...errors },
+    }),
+    async (c) =>
+      c.json(
+        await changeBuild(c.env.DB, c.get('actor'), c.req.valid('param').id, c.req.valid('json')),
+        200,
+      ),
+  );
   app.openapi(
     createRoute({
       method: 'post',

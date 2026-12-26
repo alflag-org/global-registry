@@ -260,6 +260,7 @@ export const auditQuery = z
         'vlans',
         'prefixes',
         'ip_addresses',
+        'builds',
       ])
       .optional(),
     entity_id: id.optional(),
