@@ -6,6 +6,7 @@ Self-hosted infrastructure inventory and IP address management for Cloudflare Wo
 
 - Devices, virtual machines, and interfaces organized by location.
 - VLANs, IPv4/IPv6 prefixes, address reservations, and automatic IP allocation.
+- Audited guest build reservations with family numbering, IPAM and Proxmox slot ownership.
 - Audit history with actors and before-and-after snapshots.
 - REST API with OpenAPI documentation and an interactive explorer.
 - English and Japanese UI.

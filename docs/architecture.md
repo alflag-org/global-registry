@@ -28,6 +28,16 @@ Deleting a Device or Virtual Machine removes its Interfaces but retains IP addre
 
 Normal writes go through the API. Direct database changes bypass application validation and audit. Audit records cannot be edited through the application; a database administrator can still alter the schema or restore data.
 
+## Guest build reservations
+
+`POST /api/v1/builds` allocates a family serial, a cluster-wide Proxmox slot shared by QEMU and LXC, a MAC and an IPv4 address in one audited D1 batch. The controller supplies a candidate slot and MAC after inspecting Proxmox. The host Device must already match the Proxmox source scope, node identifier and Prefix location. The serial exceeds the controller's reviewed floor, the largest existing numeric suffix for that family across sites, and every prior reservation. Family names cannot end in a digit. One unfinished reservation per family is allowed.
+
+The IP starts reserved. Supplying the verified identity on a conditional update creates the VM and its `net0` interface and assigns the IP in the same batch. D1 triggers protect the slot, name, MAC and dependent inventory from generic changes. Binding records ownership. Provisioning clients must filter by build state before admitting a host to normal rollout.
+
+`PATCH /api/v1/builds/{id}` requires the last observed version. A database trigger rejects stale writers and rolls back their dependent changes and audits. An optional execution lease lasts 30 minutes and renews on matching writes. Entering READY, FAILED or DELETED releases the lease. Lease IDs coordinate controllers within the existing Access trust boundary. Expiry never releases resources. The controller verifies the provider, service, monitoring and log delivery. Registry requires the machine identity, SSH fingerprint and boot volume for READY and checks any supplied public key against the fingerprint.
+
+A DELETED transition releases only the reservation's inventory records. The receipt remains for request replay and serial allocation. Registry does not interact with the hypervisor or delete storage.
+
 ## Authentication
 
 Every request requires the Worker runtime's `ctx.access`. Global Registry uses the identity returned by `getIdentity()` to record the Access user ID or Service Token Client ID. All admitted identities can read and edit inventory.

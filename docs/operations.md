@@ -12,6 +12,14 @@ For a fork, keep the production branch at `master`, the project name at `global-
 
 After deployment, use the [verification steps](deployment.md#verify-deployment) to check Access, the UI, API documentation, and an audited mutation. Build success confirms publishing; it does not verify Access policies or application behavior.
 
+## Provision a guest through the API
+
+Before enabling a family, reconcile current and retired names, registered node identities and network reservations. Supply the highest already issued number as `minimum_serial`. Limit allocation to the reviewed inclusive `pool_start` and `pool_end` inside an IPv4 Prefix. Omit both only for a dedicated allocation Prefix. Inventory must account for static addresses, gateways and DHCP use. The API explorer at `/docs` describes the non-secret placement and verification fields.
+
+Keep a stable `request_id` for each create request. After an interrupted call, query `GET /api/v1/builds?request_id=UUID` or replay the original body. Both return the same receipt, including a completed deletion. A POST conflict with code `reservation_conflict` indicates allocation was rejected. Other conflicts require inspecting the current record. List active reservations with `GET /api/v1/builds?family=FAMILY`. Append `&include_deleted=1` for the full family history.
+
+Resume only after checking the provider task and guest identity, particularly after lease expiry. Preserve the reservation while investigating a failed build. To retire the guest, first mark it DELETING. Confirm external cleanup, dedicated disk removal and preservation of retained data before submitting DELETED. Neither state transition runs provider operations.
+
 ## Backups
 
 Treat exports as sensitive inventory, including audit identities. Keep them outside the source repository, restrict access, and use your organization's backup retention policy. Follow Cloudflare's [D1 export/import documentation](https://developers.cloudflare.com/d1/best-practices/import-export-data/) for the selected database. Periodically validate backups in an isolated database before relying on them.
