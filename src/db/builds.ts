@@ -4,6 +4,7 @@ import type { Query } from '../api/schemas';
 import { address } from '../ipam/address';
 import { nextAddress } from '../ipam/allocate';
 import { ipColumns, interfaceColumns, vmColumns } from './columns';
+import { hostFormat } from './hostnames';
 import { list } from './lists';
 import { auditStatement, assertChanged, batch, required, snapshot } from './mutations';
 import type { Row } from './types';
@@ -23,6 +24,7 @@ export async function listBuilds(db: D1Database, query: Query) {
     [],
     {
       family: 'family',
+      name: 'name',
       request_id: 'request_id',
     },
   );
@@ -48,43 +50,81 @@ async function replay(db: D1Database, input: Reservation) {
     pool_end: input.pool_end ?? null,
   };
   for (const key of Object.keys(expected) as (keyof Reservation)[]) {
-    // A lease belongs to an execution attempt, not to the allocation.
-    if (key !== 'lease_id' && JSON.stringify(expected[key]) !== JSON.stringify(saved[key]))
+    // Lease and excluded names describe the attempt. The original name stays pinned.
+    if (key === 'lease_id' || key === 'excluded_names') continue;
+    if (JSON.stringify(expected[key]) !== JSON.stringify(saved[key]))
       throw conflict('The request ID already belongs to a different allocation.');
   }
   return saved;
 }
 
-// Compute the serial in the same write that takes the unique family slot.
-// Include legacy inventory and retired builds, even across providers.
-const reserveSql = `
-WITH request(family,floor) AS (VALUES(?,?)),
-inventory(name) AS (
- SELECT lower(name) FROM virtual_machines UNION ALL SELECT lower(name) FROM devices
- UNION ALL SELECT lower(dns_name) FROM ip_addresses
+// Generate and claim the first free candidate in the same write. Only the
+// number of validated serial fields affects the SQL, all text is bound.
+function reserveSql(serials: number) {
+  return `
+WITH RECURSIVE request(family,floor,domain,provider,site,numbered,format) AS (VALUES(?,?,?,?,?,?,?)),
+inventory(name,site,provider) AS (
+ SELECT lower(v.name),l.slug,v.source_scope FROM virtual_machines v
+ LEFT JOIN devices d ON d.id=v.host_device_id LEFT JOIN locations l ON l.id=d.location_id
+ UNION ALL
+ SELECT lower(d.name),l.slug,d.source_scope FROM devices d JOIN locations l ON l.id=d.location_id
+ UNION ALL
+ SELECT lower(i.dns_name),l.slug,coalesce(v.source_scope,d.source_scope)
+ FROM ip_addresses i JOIN prefixes p ON p.id=i.prefix_id JOIN locations l ON l.id=p.location_id
+ LEFT JOIN interfaces n ON n.id=i.interface_id LEFT JOIN virtual_machines v ON v.id=n.virtual_machine_id
+ LEFT JOIN devices d ON d.id=n.device_id WHERE i.dns_name IS NOT NULL
+),
+history(n,site,provider) AS (
+ SELECT serial,location,scope FROM builds JOIN request USING(family)
+ UNION ALL
+ SELECT CAST(substr(i.name,length(family)+1) AS INTEGER),i.site,i.provider FROM inventory i,request
+ WHERE i.name GLOB family||'[0-9]*' AND substr(i.name,length(family)+1) NOT GLOB '*[^0-9]*'
+ AND NOT EXISTS (SELECT 1 FROM builds WHERE name=i.name)
 ),
 numbers(n) AS (
- SELECT floor FROM request UNION ALL
- SELECT serial FROM builds JOIN request USING(family) UNION ALL
- SELECT CAST(substr(name,length(family)+1) AS INTEGER) FROM inventory,request
- WHERE name GLOB family||'[0-9]*' AND substr(name,length(family)+1) NOT GLOB '*[^0-9]*'
+ SELECT floor FROM request
+ UNION ALL SELECT h.n FROM history h,request r
+ WHERE r.domain='global' OR (r.domain='location' AND h.site=r.site)
+ OR (r.domain='provider' AND h.provider=r.provider)
 ),
-next(n) AS (SELECT MAX(n)+1 FROM numbers)
-INSERT INTO builds (id,request_id,family,minimum_serial,serial,name,scope,node,host_device_id,kind,
+taken(name) AS (
+ SELECT name FROM inventory UNION ALL SELECT name FROM builds UNION ALL SELECT value FROM json_each(?)
+),
+candidates(n) AS (
+ SELECT CASE WHEN (SELECT numbered FROM request) THEN MAX(n)+1 END FROM numbers
+ UNION ALL SELECT n+1 FROM candidates WHERE n<999999999 LIMIT 10001
+),
+rendered(n,hostname) AS (
+ SELECT n,printf(format${',n'.repeat(serials)}) FROM candidates,request
+),
+available(n,hostname) AS (
+ SELECT n,hostname FROM rendered WHERE (n IS NULL OR n<=999999999)
+ AND length(hostname)<=63 AND hostname NOT IN (SELECT name FROM taken)
+ LIMIT 1
+)
+INSERT INTO builds (id,request_id,family,minimum_serial,serial,name,location,serial_scope,name_template,scope,node,host_device_id,kind,
  vmid,mac,prefix_id,pool_start,pool_end,spec,ip_id,address,lease_id,lease_until,created_at,updated_at)
-SELECT ?,?,request.family,floor,n,request.family||printf('%02d',n),?,?,d.id,?,?,?,?,?,?,?,?,?,?,?,?,?
-FROM request,next,devices d JOIN prefixes p ON d.location_id=p.location_id
-WHERE n<=999999999 AND length(request.family||printf('%02d',n))<=63
- AND d.source='proxmox' AND d.source_scope=? AND d.source_id='node:'||? AND d.name=?
+SELECT ?,?,request.family,floor,n,hostname,site,domain,?,provider,?,d.id,?,?,?,?,?,?,?,?,?,?,?,?,?
+FROM request,available,devices d JOIN prefixes p ON d.location_id=p.location_id
+WHERE d.source='proxmox' AND d.source_scope=provider AND d.source_id='node:'||? AND d.name=?
  AND p.id=? AND p.cidr=?
  AND NOT EXISTS (SELECT 1 FROM prefixes child WHERE child.family=p.family
    AND child.prefix_length>p.prefix_length AND child.range_start>=p.range_start
    AND child.range_end<=p.range_end AND ? BETWEEN child.range_start AND child.range_end)
 RETURNING *`;
+}
 
 export async function reserve(db: D1Database, actor: string, input: Reservation) {
   const saved = await replay(db, input);
   if (saved) return saved;
+  const site = await required(
+    db,
+    'SELECT l.slug FROM prefixes p JOIN locations l ON l.id=p.location_id WHERE p.id=?',
+    input.prefix_id,
+  );
+  const location = String(site.slug);
+  if (input.location !== undefined && input.location !== location)
+    throw invalid('The requested location must match the Prefix.');
   for (let attempt = 0; attempt < 5; attempt++) {
     const id = crypto.randomUUID(),
       ipId = crypto.randomUUID();
@@ -98,16 +138,23 @@ export async function reserve(db: D1Database, actor: string, input: Reservation)
       if (p.family !== 4) throw invalid('Builds require an IPv4 Prefix.');
       const key = address(candidate).key;
       const now = new Date().toISOString();
+      const { format, serials, random } = hostFormat(input, location, now);
       const { lease_id, lease_until } = lease(input.lease_id);
       const [result] = await db.batch<Row>([
         db
-          .prepare(reserveSql)
+          .prepare(reserveSql(serials))
           .bind(
             input.family,
             input.minimum_serial,
+            input.serial_scope,
+            input.scope,
+            location,
+            serials,
+            format,
+            JSON.stringify(input.excluded_names ?? []),
             id,
             input.request_id,
-            input.scope,
+            input.name_template,
             input.node,
             input.kind,
             input.vmid,
@@ -122,7 +169,6 @@ export async function reserve(db: D1Database, actor: string, input: Reservation)
             lease_until,
             now,
             now,
-            input.scope,
             input.node,
             input.node,
             input.prefix_id,
@@ -147,6 +193,7 @@ export async function reserve(db: D1Database, actor: string, input: Reservation)
         ),
         auditStatement(db, actor, 'create', 'builds', columns, 'id=?', [id], snapshot(columns)),
       ]);
+      if (!result!.meta.changes && random) continue;
       assertChanged(result!.meta.changes);
       return read(result!.results[0]!);
     } catch (error) {

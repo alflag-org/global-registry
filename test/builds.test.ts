@@ -21,7 +21,7 @@ async function request(site: number, family: string) {
     node,
     kind: 'qemu',
     vmid: 110,
-    mac: `02:11:22:33:44:0${site}`,
+    mac: `02:11:22:33:44:${site.toString(16).padStart(2, '0')}`,
     prefix_id: pool.id,
     minimum_serial: 0,
     pool_start: `10.14.${site}.10`,
@@ -281,4 +281,132 @@ it('keeps the explicit serial floor and fences volume ownership during resumable
       })
     ).status,
   ).toBe(409);
+});
+
+async function cancel(row: Build) {
+  return change(await change(row, 'DELETING'), 'DELETED');
+}
+
+it('stores fixed names without allocating serials and keeps retired names reserved', async () => {
+  const req = { ...(await request(6, 'router')), name_template: 'gateway' };
+  const fixed = await reserve(req);
+  expect(fixed).toMatchObject({ family: 'router', name: 'gateway', serial: null });
+  expect(await get('builds?name=gateway')).toMatchObject({ items: [fixed] });
+  expect(await get('builds?name=gate')).toMatchObject({ total: 0 });
+  const created = await change(fixed, 'CREATING');
+  const binding = await change(created, 'CONFIGURING', {
+    identity: created.scope + '/pve/110/' + crypto.randomUUID(),
+  });
+  expect(await get('virtual-machines/' + binding.vm_id)).toMatchObject({ name: 'gateway' });
+  const retired = await cancel(binding);
+  expect(await get('builds?name=gateway')).toMatchObject({ total: 0 });
+  expect(await get('builds?name=gateway&include_deleted=1')).toMatchObject({ items: [retired] });
+  expect(await reserve(req)).toEqual(retired);
+  const next = { ...req, request_id: crypto.randomUUID() };
+  expect((await api('builds', 'POST', next)).status).toBe(409);
+  expect(await reserve({ ...next, name_template: '{family}{serial:03d}' })).toMatchObject({
+    name: 'router001',
+    serial: 1,
+  });
+});
+
+it('respects the location and provider domains and never renames earlier guests', async () => {
+  const req = await request(7, 'api');
+  const another = await request(8, 'api');
+  const prefix = await get('prefixes/' + req.prefix_id);
+  const location = String((await get('locations/' + prefix.location_id)).slug);
+  const policy = { serial_scope: 'location', name_template: '{location}-{family}{serial}' };
+  const a = await reserve({ ...req, ...policy, location });
+  expect(a).toMatchObject({ location, name: location + '-api1', serial: 1 });
+  await cancel(a);
+  const b = await reserve({ ...another, ...policy });
+  expect(b.serial).toBe(1);
+  expect(b.name).not.toBe(a.name);
+  await cancel(b);
+  await create('devices', {
+    location_id: prefix.location_id,
+    name: 'other-pve',
+    role: 'hypervisor',
+    source: 'proxmox',
+    source_scope: 'other',
+    source_id: 'node:other-pve',
+  });
+  const second = { ...req, scope: 'other', node: 'other-pve' };
+  const template = '{provider}-{platform}-{zone}-{serial:04d}-{serial}';
+  const c = await reserve({
+    ...second,
+    request_id: crypto.randomUUID(),
+    name_template: template,
+    serial_scope: 'provider',
+  });
+  expect(c).toMatchObject({ serial: 1, name: 'other-vm-infra-0001-1' });
+  await cancel(c);
+  const d = await reserve({ ...second, ...policy, request_id: crypto.randomUUID() });
+  expect(d).toMatchObject({ serial: 2, name: location + '-api2' });
+  await cancel(d);
+  const e = await reserve({
+    ...another,
+    request_id: crypto.randomUUID(),
+    kind: 'lxc',
+    name_template: 'new-{platform}{serial:02d}',
+  });
+  expect(e).toMatchObject({ serial: 3, name: 'new-lxc03' });
+  expect(await get('builds/' + a.id)).toMatchObject({
+    name: a.name,
+    name_template: policy.name_template,
+  });
+});
+
+it('checks the template before writing and preserves a generated name across retries', async () => {
+  const req = await request(9, 'web');
+  for (const template of [
+    'a{unknown}',
+    'a{serial:001d}',
+    '{random:0}',
+    '{random:64}',
+    '{serial}',
+    'bad-',
+    'a{serial:063d}',
+    '{family!s}',
+    '{provider.upper}',
+    'x%',
+    'broken{',
+  ]) {
+    const result = await api('builds', 'POST', { ...req, name_template: template });
+    expect(result.status, template).toBe(400);
+  }
+  expect((await api('builds', 'POST', { ...req, location: 'unrelated' })).status).toBe(400);
+  expect(await get('ip-addresses?prefix_id=' + req.prefix_id)).toMatchObject({ total: 0 });
+  const excluded_names = [...'abcdefghijklmnopqrstuvwxyz'];
+  const exhausted = await api('builds', 'POST', {
+    ...req,
+    name_template: '{random:1}',
+    excluded_names,
+  });
+  expect(exhausted.status).toBe(409);
+  expect(await get('builds?request_id=' + req.request_id)).toMatchObject({ total: 0 });
+  const dynamic = { ...req, name_template: '{random:6}-{timestamp}-{random:2}' };
+  const row = await reserve(dynamic);
+  expect(row.serial).toBeNull();
+  expect(row.name).toMatch(/^[a-z][a-z0-9]{5}-\d{14}-[a-z0-9]{2}$/);
+  expect(row.name.split('-')[1]).toBe(row.created_at.replace(/\D/g, '').slice(0, 14));
+  expect(await reserve({ ...dynamic, excluded_names: [row.name] })).toEqual(row);
+  expect((await api('builds', 'POST', { ...dynamic, name_template: 'new' })).status).toBe(409);
+});
+
+it('skips names in other families, legacy inventory and current provider exclusions', async () => {
+  const req = await request(10, 'worker');
+  await create('virtual-machines', { name: 'ALIAS-001' });
+  await create('ip-addresses', {
+    prefix_id: req.prefix_id,
+    address: '10.14.10.22',
+    status: 'reserved',
+    dns_name: 'alias-002',
+  });
+  const spec = { ...req, name_template: 'alias-{serial:03d}', excluded_names: ['alias-003'] };
+  const first = await reserve(spec);
+  expect(first).toMatchObject({ name: 'alias-004', serial: 4 });
+  await cancel(first);
+  const other = await reserve({ ...spec, request_id: crypto.randomUUID(), family: 'new' });
+  expect(other).toMatchObject({ name: 'alias-005', serial: 5 });
 });

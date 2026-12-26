@@ -242,7 +242,7 @@ export function registerRoutes(app: OpenAPIHono<ApiEnvironment>) {
       method: 'post',
       path,
       tags,
-      summary: 'Reserve a serial, cluster slot, MAC and IPv4 address or replay the same request',
+      summary: 'Reserve a hostname, cluster slot, MAC and IPv4 address or replay the same request',
       request: { body: { required: true, content: json(reserveInput).content } },
       responses: { 201: json(build), ...errors },
     }),

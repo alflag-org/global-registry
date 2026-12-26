@@ -1,5 +1,5 @@
 import { z } from '@hono/zod-openapi';
-import { pagination } from './schemas';
+import { locationInput, pagination } from './schemas';
 
 const family = z
   .string()
@@ -17,6 +17,16 @@ const spec = z.strictObject({
   disk_gib: z.int().positive().max(1_000_000_000),
   digest: z.string().regex(/^[a-f0-9]{64}$/),
 });
+export const hostName = z.string().regex(/^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/);
+const naming = {
+  name_template: z
+    .string()
+    .min(1)
+    .max(512)
+    .regex(/^[a-z0-9{}:-]+$/)
+    .default('{family}{serial:02d}'),
+  serial_scope: z.enum(['global', 'location', 'provider']).default('global'),
+};
 const placement = {
   request_id: z.uuid(),
   family,
@@ -32,6 +42,12 @@ const placement = {
 export const reserveInput = z
   .strictObject({
     ...placement,
+    ...naming,
+    location: locationInput.shape.slug.optional(),
+    excluded_names: z
+      .array(z.string().regex(/^[a-z][a-z0-9-]{0,62}$/))
+      .max(10000)
+      .optional(),
     pool_start: z.ipv4().optional(),
     pool_end: z.ipv4().optional(),
     lease_id: z.uuid().optional(),
@@ -86,8 +102,10 @@ export const build = z
   .object({
     ...placement,
     id: z.uuid(),
-    name: label,
-    serial: z.int().positive(),
+    ...naming,
+    location: z.string(),
+    name: hostName,
+    serial: z.int().positive().nullable(),
     host_device_id: z.uuid(),
     ip_id: z.uuid(),
     address: z.ipv4(),
@@ -113,12 +131,13 @@ export const buildQuery = z
     limit: pagination.limit,
     offset: pagination.offset,
     family: family.optional(),
+    name: hostName.optional(),
     request_id: z.uuid().optional(),
     include_deleted: z.literal('1').optional(),
   })
   .refine(
-    (q) => !q.include_deleted || !!q.family,
-    'A family is required to include retired builds.',
+    (q) => !q.include_deleted || !!q.family || !!q.name,
+    'A family or exact hostname is required to include retired builds.',
   );
 export type Build = z.infer<typeof build>;
 export type Reservation = z.infer<typeof reserveInput>;
