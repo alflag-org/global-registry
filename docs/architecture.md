@@ -6,6 +6,12 @@ Cloudflare Access authenticates requests before they reach the Worker. The Worke
 
 The UI uses the browser language unless `localStorage.registry-lang` contains `en` or `ja`. Invalid preferences and unavailable browser storage fall back to the browser language. Initial shell labels and the language selector remain hidden until the client applies that language, preserving their layout. The localized shell becomes visible before API data loads.
 
+## Inventory labels
+
+Links and form choices show names while URLs, filters and writes use UUIDs. Interface labels include the owner, VLAN labels include the VLAN number, and prefixes show their CIDR with the name when present. Audit entries use the name recorded in the after or before snapshot so that renaming or deleting a record preserves its history.
+
+`GET /api/v1/references/{type}` returns compact labels and optional context for duplicate names. Lists reuse the paged choices loaded for filters. Detail pages reuse embedded records and request missing labels by type with up to 200 comma-separated UUIDs in `ids`. Unset relationships display a dash and missing targets display a localized unknown label.
+
 ## Data model
 
 - Locations group Devices, VLANs, and Prefixes.

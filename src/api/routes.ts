@@ -6,6 +6,7 @@ import * as q from '../db/queries';
 import * as details from '../db/details';
 import { allocate } from '../ipam/allocate';
 import { list } from '../db/lists';
+import { listReferences } from '../db/references';
 import { required } from '../db/mutations';
 import type { ApiEnvironment } from '../db/types';
 const json = <T extends z.ZodType>(schema: T) => ({
@@ -213,6 +214,18 @@ const resources: Resource[] = [
 ];
 export function registerRoutes(app: OpenAPIHono<ApiEnvironment>) {
   for (const resource of resources) registerResource(app, resource);
+  app.openapi(
+    createRoute({
+      method: 'get',
+      path: '/api/v1/references/{type}',
+      tags: ['References'],
+      summary: 'List display labels for inventory references',
+      request: { params: s.referenceParams, query: s.referenceQuery },
+      responses: { 200: json(s.referencePage), ...errors },
+    }),
+    async (c) =>
+      c.json(await listReferences(c.env.DB, c.req.valid('param').type, c.req.valid('query')), 200),
+  );
   const path = '/api/v1/builds';
   const tags = ['Build'];
   app.openapi(
