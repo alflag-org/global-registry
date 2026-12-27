@@ -86,6 +86,7 @@ const fieldNames = {
     action: 'Action',
     entity_type: 'Entity type',
     entity_id: 'Entity ID',
+    entity: 'Entity',
     created_at: 'Created at',
     updated_at: 'Updated at',
     before_json: 'Before JSON',
@@ -130,6 +131,7 @@ const fieldNames = {
     action: 'アクション',
     entity_type: 'エンティティ種別',
     entity_id: 'エンティティID',
+    entity: 'エンティティ',
     created_at: '作成日時',
     updated_at: '更新日時',
     before_json: '変更前',
@@ -191,6 +193,8 @@ const messages = {
       'Delete this record? Dependent allocations are retained; required relationships may prevent deletion.',
     requestFailed: 'Request failed.',
     notFound: 'Page not found.',
+    unknown: 'Unknown',
+    builds: 'Builds',
     homeTitle: 'Infrastructure inventory',
     language: 'Language',
     sectionInfrastructure: 'Infrastructure',
@@ -224,6 +228,8 @@ const messages = {
       'このレコードを削除しますか？依存する割り当ては保持されますが、必須の関連付けがある場合は削除できません。',
     requestFailed: 'リクエストに失敗しました。',
     notFound: 'ページが見つかりません。',
+    unknown: '不明',
+    builds: 'ビルド',
     homeTitle: 'ダッシュボード',
     language: '言語',
     sectionInfrastructure: 'インフラ',
@@ -265,7 +271,7 @@ const refs = {
 };
 // Filter parameters that become dropdowns instead of free-text inputs.
 const filterChoices = {
-  entity_type: ['devices', 'interfaces', 'ip_addresses', 'locations', 'prefixes', 'virtual_machines', 'vlans'],
+  entity_type: ['builds', 'devices', 'interfaces', 'ip_addresses', 'locations', 'prefixes', 'virtual_machines', 'vlans'],
   action: ['allocate', 'create', 'delete', 'release', 'update'],
 };
 // Editor fields that offer suggestions from existing records while staying free-text.
@@ -317,20 +323,89 @@ function primitive(schema) {
     type: Array.isArray(schema.type) ? schema.type.find((type) => type !== 'null') : schema.type,
   };
 }
-const display = (row) => row.name || row.cidr || row.address || row.slug || row.id;
-function valueNode(key, value) {
+function display(row) {
+  if (row.entity_type) {
+    // Use the recorded name even after a rename, release or deletion.
+    try {
+      row = JSON.parse(row.after_json ?? row.before_json) ?? {};
+    } catch {
+      return t('unknown');
+    }
+  }
+  if (row.cidr && row.name) return row.name + ' (' + row.cidr + ')';
+  if (row.vid) return row.name + ' (' + row.vid + ')';
+  return row.name || row.cidr || row.address || row.slug || t('unknown');
+}
+const labels = new Map();
+const referencePath = (path, id) => '/' + path + '/' + id;
+async function optionsFor(path, ids) {
+  const rows = [];
+  for (;;) {
+    const params = new URLSearchParams({ limit: 200, offset: rows.length });
+    if (ids) params.set('ids', ids.join(','));
+    const page = await request('/api/v1/' + path + '?' + params);
+    rows.push(...page.items);
+    const more = page.has_more ?? rows.length < page.total;
+    if (!more || !page.items.length) return rows;
+  }
+}
+async function loadReferences(path, ids) {
+  const rows = await optionsFor('references/' + path, ids);
+  const counts = new Map();
+  for (const { label } of rows) counts.set(label, (counts.get(label) || 0) + 1);
+  return rows.map(({ id, label, context }) => {
+    const text = counts.get(label) > 1 && context ? label + ' · ' + context : label;
+    labels.set(referencePath(path, id), text);
+    return { id, text };
+  });
+}
+async function detailReferences(path, row, related) {
+  // Reuse embedded records and batch the remaining IDs across all visible tables.
+  for (const [target, item] of [
+    [path, row],
+    ['locations', row.location],
+    ['devices', row.host_device],
+    ['vlans', row.vlan],
+  ])
+    if (item) labels.set(referencePath(target, item.id), display(item));
+  for (const nic of row.interfaces || [])
+    labels.set(referencePath('interfaces', nic.id), row.name + ' / ' + nic.name);
+  const missing = new Map();
+  for (const item of [row, ...related]) {
+    for (const [key, target] of Object.entries(refs)) {
+      const id = item[key];
+      if (!id || labels.has(referencePath(target, id))) continue;
+      if (!missing.has(target)) missing.set(target, new Set());
+      missing.get(target).add(id);
+    }
+  }
+  await Promise.all(
+    Array.from(missing, ([target, ids]) => loadReferences(target, [...ids]).catch(errorBox)),
+  );
+}
+function valueNode(key, row) {
+  const value = row[key];
+  if (key === 'entity_id') return el('span', display(row));
+  if (key === 'entity_type') return el('span', choiceLabel(key, value));
   if (value == null) return el('span', '—', { class: 'muted' });
-  if (refs[key]) return link(String(value), '/' + refs[key] + '/' + value);
+  if (refs[key]) {
+    const href = referencePath(refs[key], value);
+    return link(labels.get(href) || t('unknown'), href);
+  }
   if (key === 'action' || key === 'status') return el('span', valueLabel(value));
   if (key.endsWith('_json')) {
+    const details = el('details');
+    details.append(el('summary', 'JSON'));
     try {
-      return el('pre', JSON.stringify(JSON.parse(value), null, 2));
+      details.append(el('pre', JSON.stringify(JSON.parse(value), null, 2)));
     } catch {
-      return el('pre', value);
+      details.append(el('pre', value));
     }
+    return details;
   }
   return el('span', String(value));
 }
+const columnTitle = (key) => title(key === 'entity_id' ? 'entity' : key);
 function table(path, rows) {
   if (!rows.length) return el('p', t('noRecords'), { class: 'muted' });
   const preferred = {
@@ -346,7 +421,7 @@ function table(path, rows) {
   const columns = preferred[path];
   const t2 = el('table');
   const head = el('tr');
-  for (const col of columns) head.append(el('th', title(col)));
+  for (const col of columns) head.append(el('th', columnTitle(col)));
   t2.append(el('thead'));
   t2.firstChild.append(head);
   const body = el('tbody');
@@ -357,7 +432,7 @@ function table(path, rows) {
       td.append(
         index === 0
           ? link(String(row[col] ?? '—'), '/' + path + '/' + row.id)
-          : valueNode(col, row[col]),
+          : valueNode(col, row),
       );
       tr.append(td);
     });
@@ -368,17 +443,6 @@ function table(path, rows) {
   wrapper.append(t2);
   return wrapper;
 }
-async function optionsFor(path) {
-  let items = [],
-    offset = 0;
-  for (;;) {
-    const result = await request('/api/v1/' + path + '?limit=200&offset=' + offset);
-    items.push(...result.items);
-    offset += result.items.length;
-    if (offset >= result.total || !result.items.length) break;
-  }
-  return items;
-}
 let sourceRows;
 async function sourceSuggestions(key) {
   if (!sourceRows) {
@@ -388,6 +452,7 @@ async function sourceSuggestions(key) {
   return [...new Set(sourceRows.map((row) => row[key]).filter(Boolean))].sort();
 }
 function choiceLabel(key, value) {
+  if (key === 'entity_type' && value === 'builds') return t('builds');
   if (key === 'entity_type') return names[value.replace(/_/g, '-')] || value;
   return valueLabel(value);
 }
@@ -398,13 +463,13 @@ async function field(key, schema, value, required) {
     input = el('select');
     if (!required) input.append(el('option', t('none'), { value: '' }));
     else input.append(el('option', t('choose'), { value: '' }));
-    for (const row of await optionsFor(refs[key]))
-      input.append(el('option', display(row) + ' · ' + row.id.slice(0, 8), { value: row.id }));
+    for (const { id, text } of await loadReferences(refs[key]))
+      input.append(el('option', text, { value: id }));
   } else if (base.enum || filterChoices[key]) {
     input = el('select');
     if (!required) input.append(el('option', t('none'), { value: '' }));
     for (const v of base.enum || filterChoices[key])
-      input.append(el('option', base.enum ? v : choiceLabel(key, v), { value: v }));
+      input.append(el('option', choiceLabel(key, v), { value: v }));
   } else if (key === 'description') input = el('textarea');
   else if (sourceKeys.includes(key)) {
     input = el('input', undefined, { type: 'text', list: 'dl-' + key });
@@ -576,30 +641,24 @@ async function detailPage(path, id) {
   if (path === 'interfaces')
     actions.append(link(t('registerIp'), '/ip-addresses/new?interface_id=' + id, 'button'));
   main.append(actions);
-  const dl = el('dl');
-  for (const [key, value] of Object.entries(row)) {
-    if (value !== null && typeof value === 'object') continue;
-    dl.append(el('dt', title(key)), el('dd'));
-    dl.lastChild.append(valueNode(key, value));
-  }
-  main.append(dl);
-  for (const [key, target] of [
-    ['location', 'locations'],
-    ['host_device', 'devices'],
-    ['vlan', 'vlans'],
-  ])
-    if (row[key]) {
-      main.append(el('h2', title(key)), link(display(row[key]), '/' + target + '/' + row[key].id));
-    }
-  for (const [key, target] of [
+  const related = [
     ['interfaces', 'interfaces'],
     ['ip_addresses', 'ip-addresses'],
     ['virtual_machines', 'virtual-machines'],
     ['more_specific_prefixes', 'prefixes'],
-  ])
-    if (row[key]) {
-      main.append(el('h2', title(key)), table(target, row[key]));
-    }
+  ].filter(([key]) => row[key]);
+  await detailReferences(path, row, related.flatMap(([key]) => row[key]));
+  const fields = path === 'virtual-machines' ? { ...row, location_id: row.location?.id } : row;
+  const dl = el('dl');
+  for (const [key, value] of Object.entries(fields)) {
+    if (['id', 'location', 'host_device', 'vlan'].includes(key)) continue;
+    if (value !== null && typeof value === 'object') continue;
+    dl.append(el('dt', columnTitle(key)), el('dd'));
+    dl.lastChild.append(valueNode(key, fields));
+  }
+  main.append(dl);
+  for (const [key, target] of related)
+    main.append(el('h2', title(key)), table(target, row[key]));
   if (row.related_page) {
     const { limit, offset, has_more } = row.related_page;
     main.append(el('p', t('relatedPage', Math.floor(offset / limit) + 1), { class: 'muted' }));

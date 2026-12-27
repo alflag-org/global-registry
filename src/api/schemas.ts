@@ -215,6 +215,26 @@ export const pagination = {
   limit: z.coerce.number().int().min(1).max(200).default(50),
   offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
 };
+export const referenceParams = z.object({
+  type: z.enum(['locations', 'devices', 'virtual-machines', 'interfaces', 'vlans', 'prefixes']),
+});
+export const referenceQuery = z.strictObject({
+  ids: z
+    .string()
+    .max(200 * 37 - 1)
+    .transform((value) => value.split(','))
+    .pipe(z.array(id).min(1).max(200))
+    .optional()
+    .describe('Comma-separated UUIDs of up to 200 referenced records. Omit to list choices.'),
+  limit: pagination.limit,
+  offset: pagination.offset,
+});
+export const referencePage = z.object({
+  items: z.array(z.object({ id, label: z.string(), context: z.string().nullable() })),
+  has_more: z.boolean(),
+});
+export type ReferenceType = z.infer<typeof referenceParams>['type'];
+export type ReferenceQuery = z.infer<typeof referenceQuery>;
 export const locationQuery = z.object(pagination).strict();
 export const deviceQuery = z
   .object({
